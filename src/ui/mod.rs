@@ -224,6 +224,9 @@ pub(crate) trait LemnaUI {
         event: &Event<T>,
         previously_focused_nodes: &mut HashSet<NodeId>,
     ) {
+        if event.signals.signals.is_empty() {
+            return;
+        }
         self.with_focus_context(|ctx| {
             ctx.handle_event_signals(event, previously_focused_nodes);
         });
@@ -465,7 +468,10 @@ pub(crate) trait LemnaUI {
                 let focus = self.active_focus();
                 let mut event = Event::new(event::Tick, self.event_cache(), focus);
                 self.with_node(|node| node.tick(&mut event));
+                let mut previously_focused_nodes = HashSet::new();
+                self.handle_focus_or_blur(&event, &mut previously_focused_nodes);
                 self.apply_event_results(&event);
+                self.handle_event_signals(&event, &mut previously_focused_nodes);
                 for custom_input in event.custom_inputs.drain(..) {
                     match custom_input.downcast_ref::<Input>() {
                         // If the custom input is an Input, handle it as a normal input event
