@@ -340,14 +340,16 @@ impl Component for TextAreaContainer {
         let inner = inner.unwrap();
         let frame = self.frame_bounds(aabb, Some(inner));
         let old = self.state_ref().scroll_position;
+        let target_height = target.size().height;
+        let frame_height = frame.size().height;
         if target.pos.y < frame.pos.y {
             self.state_mut().scroll_position += target.pos.y - frame.pos.y;
-        } else if target.size().height <= frame.size().height
-            && target.bottom_right.y > frame.bottom_right.y
-        {
-            self.state_mut().scroll_position += target.bottom_right.y - frame.bottom_right.y;
-        } else if target.pos.y > frame.bottom_right.y {
-            self.state_mut().scroll_position += target.pos.y - frame.bottom_right.y;
+        } else if target.bottom_right.y > frame.bottom_right.y {
+            if target_height <= frame_height {
+                self.state_mut().scroll_position += target.bottom_right.y - frame.bottom_right.y;
+            } else {
+                self.state_mut().scroll_position += target.pos.y - frame.pos.y;
+            }
         }
         let visible_height = (aabb.height() - self.state_ref().border_width_px * 2.0).max(0.0);
         let max = (inner.height - visible_height).max(0.0);
