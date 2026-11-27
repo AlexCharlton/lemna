@@ -295,32 +295,26 @@ impl Component for Div {
         // Calculate our own frame bounds
         let frame = self.frame_bounds(aabb, inner_scale);
 
-        // Calculate how much to scroll to bring target into view
-        // Only scroll if the target is outside the current frame
+        // Scroll to maximize how much of the target is visible in the frame.
+        // - If the target is above/left of the frame: align its start edge to the frame.
+        // - If it extends past the end of the frame and fits: align its end edge.
+        // - If it extends past the end and does not fit: align its start edge so the
+        //   frame is filled with as much of the target as possible from the start.
 
         if self.y_scrollable() {
             let target_height = target_aabb.size().height;
             let frame_height = frame.size().height;
 
-            // Check if target is above the visible frame (same logic regardless of size)
             if target_aabb.pos.y < frame.pos.y {
-                // Scroll up to show the top of the target
                 self.state_mut().scroll_position.y += target_aabb.pos.y - frame.pos.y;
                 scrolled = true;
-            }
-            // If target fits entirely in frame, try to show the whole target
-            else if target_height <= frame_height
-                && target_aabb.bottom_right.y > frame.bottom_right.y
-            {
-                // Scroll down to show the bottom of the target
-                self.state_mut().scroll_position.y +=
-                    target_aabb.bottom_right.y - frame.bottom_right.y;
-                scrolled = true;
-            } else if target_aabb.pos.y > frame.bottom_right.y {
-                // Target is too large to fit, always prioritize showing the top
-                // Check if target top is below the visible frame
-                // Scroll down to show the top of the target
-                self.state_mut().scroll_position.y += target_aabb.pos.y - frame.bottom_right.y;
+            } else if target_aabb.bottom_right.y > frame.bottom_right.y {
+                if target_height <= frame_height {
+                    self.state_mut().scroll_position.y +=
+                        target_aabb.bottom_right.y - frame.bottom_right.y;
+                } else {
+                    self.state_mut().scroll_position.y += target_aabb.pos.y - frame.pos.y;
+                }
                 scrolled = true;
             }
         }
@@ -329,26 +323,16 @@ impl Component for Div {
             let target_width = target_aabb.size().width;
             let frame_width = frame.size().width;
 
-            // Check if target is left of the visible frame (same logic regardless of size)
             if target_aabb.pos.x < frame.pos.x {
-                // Scroll left to show the left of the target
                 self.state_mut().scroll_position.x += target_aabb.pos.x - frame.pos.x;
                 scrolled = true;
-            }
-            // If target fits entirely in frame, try to show the whole target
-            else if target_width <= frame_width
-                && target_aabb.bottom_right.x > frame.bottom_right.x
-            {
-                // Check if target is right of the visible frame
-                // Scroll right to show the right of the target
-                self.state_mut().scroll_position.x +=
-                    target_aabb.bottom_right.x - frame.bottom_right.x;
-                scrolled = true;
-            } else if target_aabb.pos.x > frame.bottom_right.x {
-                // Target is too large to fit, always prioritize showing the left
-                // Check if target left is right of the visible frame
-                // Scroll right to show the left of the target
-                self.state_mut().scroll_position.x += target_aabb.pos.x - frame.bottom_right.x;
+            } else if target_aabb.bottom_right.x > frame.bottom_right.x {
+                if target_width <= frame_width {
+                    self.state_mut().scroll_position.x +=
+                        target_aabb.bottom_right.x - frame.bottom_right.x;
+                } else {
+                    self.state_mut().scroll_position.x += target_aabb.pos.x - frame.pos.x;
+                }
                 scrolled = true;
             }
         }
@@ -650,10 +634,27 @@ mod tests {
         let scrolled = div.on_scroll_to(target_aabb, aabb, inner_scale);
 
         assert!(scrolled);
-        // Should scroll down to show top of target (not bottom, since it's too large)
-        // Target top is at 120, frame bottom is at 100
-        // So we scroll by 120 - 100 = 20
-        assert_eq!(div.state_ref().scroll_position.y, 20.0);
+        // Too large to fit: align top of target to top of frame to maximize visible area.
+        // Target top is at 120, frame top is at 0 → scroll by 120
+        assert_eq!(div.state_ref().scroll_position.y, 120.0);
+    }
+
+    #[test]
+    fn test_scroll_to_large_target_partially_visible() {
+        let mut div = Div::new().scroll_y();
+        div.state_mut().scroll_position.y = 0.0;
+
+        // Frame: 0,0 to 100,100
+        // Target: 0,40 to 100,200 (starts in frame, too tall to fit)
+        let aabb = Rect::new(Pos::new(0.0, 0.0, 0.0), Scale::new(100.0, 100.0));
+        let target_aabb = Rect::new(Pos::new(0.0, 40.0, 0.0), Scale::new(100.0, 160.0));
+        let inner_scale = Some(Scale::new(100.0, 250.0));
+
+        let scrolled = div.on_scroll_to(target_aabb, aabb, inner_scale);
+
+        assert!(scrolled);
+        // Align target top to frame top so the full frame shows the target
+        assert_eq!(div.state_ref().scroll_position.y, 40.0);
     }
 
     #[test]
@@ -720,10 +721,9 @@ mod tests {
         let scrolled = div.on_scroll_to(target_aabb, aabb, inner_scale);
 
         assert!(scrolled);
-        // Should scroll to show left edge (prioritize left for large targets)
-        // Target left is at 120, frame right is at 100
-        // So we scroll by 120 - 100 = 20
-        assert_eq!(div.state_ref().scroll_position.x, 20.0);
+        // Too large to fit: align left of target to left of frame to maximize visible area.
+        // Target left is at 120, frame left is at 0 → scroll by 120
+        assert_eq!(div.state_ref().scroll_position.x, 120.0);
     }
 
     #[test]
