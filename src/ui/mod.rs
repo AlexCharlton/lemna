@@ -5,10 +5,10 @@ use hashbrown::HashSet;
 
 use crate::component::Component;
 use crate::event::{self, Event, EventCache, EventInput};
-use crate::instrumenting::{inst, inst_end};
 use crate::log_debug;
 use crate::node::Node;
 use crate::time::Instant;
+use crate::trace_span;
 use crate::{Dirty, NodeId, base_types::*, input::*};
 
 mod focus_helpers;
@@ -237,304 +237,343 @@ pub(crate) trait LemnaUI {
     /// Returns `true` if the input was handled, or `false` if a component marked it as ignored
     /// via [`Event::ignored`].
     fn handle_input(&mut self, input: &Input) -> bool {
-        inst("UI::handle_input");
-        self.event_cache().ignored = false;
-        // if self.node.is_none() || self.renderer.is_none() {
-        //     // If there is no node, the event has happened after exiting
-        //     // For some reason checking for both works better, even though they're unset at the same time?
-        //     return;
-        // }
-        match input {
-            Input::Resize => {
-                self.resize();
-            }
-            Input::Motion(Motion::Mouse { x, y }) => {
-                let pos = Point::new(*x, *y) * self.event_cache().scale_factor;
+        trace_span!("UI::handle_input", {
+            self.event_cache().ignored = false;
+            // if self.node.is_none() || self.renderer.is_none() {
+            //     // If there is no node, the event has happened after exiting
+            //     // For some reason checking for both works better, even though they're unset at the same time?
+            //     return;
+            // }
+            match input {
+                Input::Resize => {
+                    self.resize();
+                }
+                Input::Motion(Motion::Mouse { x, y }) => {
+                    let pos = Point::new(*x, *y) * self.event_cache().scale_factor;
 
-                if let Some(button) = self.event_cache().mouse_button_held() {
-                    if self.event_cache().drag_started.is_none() {
-                        self.event_cache().drag_started = Some(self.event_cache().mouse_position);
+                    if let Some(button) = self.event_cache().mouse_button_held() {
+                        if self.event_cache().drag_started.is_none() {
+                            self.event_cache().drag_started =
+                                Some(self.event_cache().mouse_position);
+                        }
+
+                        let drag_start = self.event_cache().drag_started.unwrap();
+
+                        if self.event_cache().drag_button.is_none()
+                            && ((drag_start.x - pos.x).abs() > event::DRAG_THRESHOLD
+                                || (drag_start.y - pos.y).abs() > event::DRAG_THRESHOLD)
+                        {
+                            self.event_cache().drag_button = Some(button);
+                            let focus = self.active_focus();
+                            let mut drag_start_event =
+                                Event::new(event::DragStart { button }, self.event_cache(), focus);
+                            drag_start_event.mouse_position =
+                                self.event_cache().drag_started.unwrap();
+                            self.handle_event(Node::drag_start, &mut drag_start_event, None);
+                            self.event_cache().drag_target = drag_start_event.target;
+                        }
                     }
 
-                    let drag_start = self.event_cache().drag_started.unwrap();
+                    self.event_cache().mouse_position = pos;
+                    let focus = self.active_focus();
+                    let mut motion_event =
+                        Event::new(event::MouseMotion, self.event_cache(), focus);
+                    self.handle_event_without_focus(Node::mouse_motion, &mut motion_event, None);
 
-                    if self.event_cache().drag_button.is_none()
-                        && ((drag_start.x - pos.x).abs() > event::DRAG_THRESHOLD
-                            || (drag_start.y - pos.y).abs() > event::DRAG_THRESHOLD)
-                    {
-                        self.event_cache().drag_button = Some(button);
-                        let focus = self.active_focus();
-                        let mut drag_start_event =
-                            Event::new(event::DragStart { button }, self.event_cache(), focus);
-                        drag_start_event.mouse_position = self.event_cache().drag_started.unwrap();
-                        self.handle_event(Node::drag_start, &mut drag_start_event, None);
-                        self.event_cache().drag_target = drag_start_event.target;
+                    let held_button = self.event_cache().mouse_button_held();
+                    if held_button.is_some() && self.event_cache().drag_button.is_some() {
+                        let mut drag_event = Event::new(
+                            event::Drag {
+                                button: held_button.unwrap(),
+                                start_pos: self.event_cache().drag_started.unwrap(),
+                            },
+                            self.event_cache(),
+                            focus,
+                        );
+                        let target = self.event_cache().drag_target;
+                        self.handle_event_without_focus(Node::drag, &mut drag_event, target);
+                    } else if motion_event.target != self.event_cache().mouse_over {
+                        if self.event_cache().mouse_over.is_some() {
+                            let mut leave_event =
+                                Event::new(event::MouseLeave, self.event_cache(), focus);
+                            let target = self.event_cache().mouse_over;
+                            self.handle_event(Node::mouse_leave, &mut leave_event, target);
+                        }
+                        if motion_event.target.is_some() {
+                            let mut enter_event =
+                                Event::new(event::MouseEnter, self.event_cache(), focus);
+                            self.handle_event(
+                                Node::mouse_enter,
+                                &mut enter_event,
+                                motion_event.target,
+                            );
+                        }
+                        self.event_cache().mouse_over = motion_event.target;
                     }
                 }
-
-                self.event_cache().mouse_position = pos;
-                let focus = self.active_focus();
-                let mut motion_event = Event::new(event::MouseMotion, self.event_cache(), focus);
-                self.handle_event_without_focus(Node::mouse_motion, &mut motion_event, None);
-
-                let held_button = self.event_cache().mouse_button_held();
-                if held_button.is_some() && self.event_cache().drag_button.is_some() {
-                    let mut drag_event = Event::new(
-                        event::Drag {
-                            button: held_button.unwrap(),
-                            start_pos: self.event_cache().drag_started.unwrap(),
+                Input::Motion(Motion::Scroll { x, y }) => {
+                    let focus = self.active_focus();
+                    let mut event = Event::new(
+                        event::Scroll {
+                            x: *x * self.event_cache().scale_factor,
+                            y: *y * self.event_cache().scale_factor,
                         },
                         self.event_cache(),
                         focus,
                     );
-                    let target = self.event_cache().drag_target;
-                    self.handle_event_without_focus(Node::drag, &mut drag_event, target);
-                } else if motion_event.target != self.event_cache().mouse_over {
+                    self.handle_event_without_focus(Node::scroll, &mut event, None);
+                }
+                Input::Press(Button::Mouse(b)) => {
+                    self.event_cache().mouse_down(*b);
+                    let focus = self.active_focus();
+                    let mut event =
+                        Event::new(event::MouseDown { button: *b }, self.event_cache(), focus);
+                    self.handle_event(Node::mouse_down, &mut event, None);
+                }
+                Input::Release(Button::Mouse(b)) => {
+                    let focus = self.active_focus();
+                    let mut event =
+                        Event::new(event::MouseUp { button: *b }, self.event_cache(), focus);
+                    self.handle_event(Node::mouse_up, &mut event, None);
+
+                    let mut is_double_click = false;
+                    // Double clicking
+                    if b == &MouseButton::Left {
+                        if self.event_cache().last_mouse_click.elapsed().as_millis()
+                            < event::DOUBLE_CLICK_INTERVAL_MS
+                            && self
+                                .event_cache()
+                                .last_mouse_click_position
+                                .dist(self.event_cache().mouse_position)
+                                < event::DOUBLE_CLICK_MAX_DIST
+                        {
+                            is_double_click = true;
+                        }
+                        self.event_cache().last_mouse_click = Instant::now();
+                        self.event_cache().last_mouse_click_position =
+                            self.event_cache().mouse_position;
+                    }
+
+                    // End drag
+                    if Some(*b) == self.event_cache().drag_button {
+                        let drag_distance = self
+                            .event_cache()
+                            .drag_started
+                            .unwrap()
+                            .dist(self.event_cache().mouse_position);
+                        if drag_distance < event::DRAG_CLICK_MAX_DIST {
+                            // Send a Click event if the drag was quite short
+                            // We send it before the drag end event, so that widgets can choose to ignore it
+                            let focus = self.active_focus();
+                            let mut click_event =
+                                Event::new(event::Click { button: *b }, self.event_cache(), focus);
+                            self.handle_event(Node::click, &mut click_event, None);
+                        }
+
+                        let focus = self.active_focus();
+                        let mut drag_end_event = Event::new(
+                            event::DragEnd {
+                                button: *b,
+                                start_pos: self.event_cache().drag_started.unwrap(),
+                            },
+                            self.event_cache(),
+                            focus,
+                        );
+                        let target = self.event_cache().drag_target;
+                        self.handle_event(Node::drag_end, &mut drag_end_event, target);
+
+                        // Clean up event cache
+                    } else if self.event_cache().is_mouse_button_held(*b) {
+                        // Resolve click
+                        let focus = self.active_focus();
+                        if is_double_click {
+                            let mut event = Event::new(
+                                event::DoubleClick { button: *b },
+                                self.event_cache(),
+                                focus,
+                            );
+                            self.handle_event(Node::double_click, &mut event, None);
+                            // Unfocus when clicking a thing not focused
+                            if event.current_node_id != Some(self.active_focus())
+                        // Ignore the root node, which is the default focus
+                            && self.active_focus() != self.root_id()
+                            {
+                                // We don't want this to cause a scroll_to
+                                self.blur(&event, true);
+                            }
+                        } else {
+                            let mut event =
+                                Event::new(event::Click { button: *b }, self.event_cache(), focus);
+                            self.handle_event(Node::click, &mut event, None);
+                            // Unfocus when clicking a thing not focused
+                            if event.current_node_id != Some(self.active_focus())
+                        // Ignore the root node, which is the default focus
+                            && self.active_focus() != self.root_id()
+                            {
+                                // We don't want this to cause a scroll_to
+                                self.blur(&event, true);
+                            }
+                        };
+                    }
+                    // Clean up cache state
+                    self.event_cache().drag_started = None;
+                    self.event_cache().drag_button = None;
+                    self.event_cache().mouse_up(*b);
+                }
+                Input::Press(Button::Keyboard(k)) => {
+                    let focus = self.active_focus();
+                    let mut event =
+                        Event::new(event::KeyDown { key: *k }, self.event_cache(), focus);
+                    event.set_focus_stack(self.focus_stack());
+                    self.handle_event(Node::key_down, &mut event, Some(focus));
+                    // Update event cache for mod key state after handling the event: we can detect the first key down of a mod key by checking if it has been held yet
+                    self.event_cache().key_down(*k);
+                }
+                Input::Release(Button::Keyboard(k)) => {
+                    if self.event_cache().key_held(*k) {
+                        self.event_cache().key_up(*k);
+                        let focus = self.active_focus();
+                        let mut event =
+                            Event::new(event::KeyPress { key: *k }, self.event_cache(), focus);
+                        event.set_focus_stack(self.focus_stack());
+                        self.handle_event(Node::key_press, &mut event, Some(focus));
+                    }
+
+                    let focus = self.active_focus();
+                    let mut event = Event::new(event::KeyUp { key: *k }, self.event_cache(), focus);
+                    event.set_focus_stack(self.focus_stack());
+                    self.handle_event(Node::key_up, &mut event, Some(focus));
+                }
+                Input::Text(s) => {
+                    let mods = self.event_cache().modifiers_held;
+                    if !mods.alt && !mods.ctrl && !mods.meta {
+                        let focus = self.active_focus();
+                        let mut event = Event::new(
+                            event::TextEntry { text: s.clone() },
+                            self.event_cache(),
+                            focus,
+                        );
+                        event.set_focus_stack(self.focus_stack());
+                        self.handle_event(Node::text_entry, &mut event, Some(focus));
+                    }
+                }
+                Input::Focus(false) => {
+                    self.event_cache().clear();
+                    let focus = self.active_focus();
+                    let mut event = Event::new(event::Blur, self.event_cache(), focus);
+                    event.set_focus_stack(self.focus_stack());
+                    self.with_node(|node| node.component.on_blur(&mut event));
+                    self.apply_event_results(&event);
+                }
+                Input::Focus(true) => {
+                    let focus = self.active_focus();
+                    let mut event = Event::new(event::Focus, self.event_cache(), focus);
+                    event.set_focus_stack(self.focus_stack());
+                    self.with_node(|node| node.component.on_focus(&mut event));
+                    self.apply_event_results(&event);
+                }
+                Input::Timer => {
+                    let focus = self.active_focus();
+                    let mut event = Event::new(event::Tick, self.event_cache(), focus);
+                    self.with_node(|node| node.tick(&mut event));
+                    let mut previously_focused_nodes = HashSet::new();
+                    self.handle_focus_or_blur(&event, &mut previously_focused_nodes);
+                    self.apply_event_results(&event);
+                    self.handle_event_signals(&event, &mut previously_focused_nodes);
+                    for custom_input in event.custom_inputs.drain(..) {
+                        match custom_input.downcast_ref::<Input>() {
+                            // If the custom input is an Input, handle it as a normal input event
+                            Some(input) => {
+                                if !self.handle_input(input) {
+                                    self.event_cache().ignored = true;
+                                }
+                            }
+                            None => {
+                                let mut custom_input_event = Event::new(
+                                    event::CustomInput { data: custom_input },
+                                    self.event_cache(),
+                                    focus,
+                                );
+                                custom_input_event.set_focus_stack(self.focus_stack());
+                                self.handle_event(
+                                    Node::custom_input,
+                                    &mut custom_input_event,
+                                    Some(focus),
+                                );
+                                self.apply_event_results(&custom_input_event);
+                            }
+                        }
+                    }
+                }
+                Input::MouseLeaveWindow => {
                     if self.event_cache().mouse_over.is_some() {
+                        let focus = self.active_focus();
                         let mut leave_event =
                             Event::new(event::MouseLeave, self.event_cache(), focus);
                         let target = self.event_cache().mouse_over;
                         self.handle_event(Node::mouse_leave, &mut leave_event, target);
                     }
-                    if motion_event.target.is_some() {
-                        let mut enter_event =
-                            Event::new(event::MouseEnter, self.event_cache(), focus);
-                        self.handle_event(Node::mouse_enter, &mut enter_event, motion_event.target);
-                    }
-                    self.event_cache().mouse_over = motion_event.target;
-                }
-            }
-            Input::Motion(Motion::Scroll { x, y }) => {
-                let focus = self.active_focus();
-                let mut event = Event::new(
-                    event::Scroll {
-                        x: *x * self.event_cache().scale_factor,
-                        y: *y * self.event_cache().scale_factor,
-                    },
-                    self.event_cache(),
-                    focus,
-                );
-                self.handle_event_without_focus(Node::scroll, &mut event, None);
-            }
-            Input::Press(Button::Mouse(b)) => {
-                self.event_cache().mouse_down(*b);
-                let focus = self.active_focus();
-                let mut event =
-                    Event::new(event::MouseDown { button: *b }, self.event_cache(), focus);
-                self.handle_event(Node::mouse_down, &mut event, None);
-            }
-            Input::Release(Button::Mouse(b)) => {
-                let focus = self.active_focus();
-                let mut event =
-                    Event::new(event::MouseUp { button: *b }, self.event_cache(), focus);
-                self.handle_event(Node::mouse_up, &mut event, None);
-
-                let mut is_double_click = false;
-                // Double clicking
-                if b == &MouseButton::Left {
-                    if self.event_cache().last_mouse_click.elapsed().as_millis()
-                        < event::DOUBLE_CLICK_INTERVAL_MS
-                        && self
-                            .event_cache()
-                            .last_mouse_click_position
-                            .dist(self.event_cache().mouse_position)
-                            < event::DOUBLE_CLICK_MAX_DIST
-                    {
-                        is_double_click = true;
-                    }
-                    self.event_cache().last_mouse_click = Instant::now();
-                    self.event_cache().last_mouse_click_position =
-                        self.event_cache().mouse_position;
-                }
-
-                // End drag
-                if Some(*b) == self.event_cache().drag_button {
-                    let drag_distance = self
-                        .event_cache()
-                        .drag_started
-                        .unwrap()
-                        .dist(self.event_cache().mouse_position);
-                    if drag_distance < event::DRAG_CLICK_MAX_DIST {
-                        // Send a Click event if the drag was quite short
-                        // We send it before the drag end event, so that widgets can choose to ignore it
+                    if self.event_cache().drag_button.is_some() {
                         let focus = self.active_focus();
-                        let mut click_event =
-                            Event::new(event::Click { button: *b }, self.event_cache(), focus);
-                        self.handle_event(Node::click, &mut click_event, None);
-                    }
-
-                    let focus = self.active_focus();
-                    let mut drag_end_event = Event::new(
-                        event::DragEnd {
-                            button: *b,
-                            start_pos: self.event_cache().drag_started.unwrap(),
-                        },
-                        self.event_cache(),
-                        focus,
-                    );
-                    let target = self.event_cache().drag_target;
-                    self.handle_event(Node::drag_end, &mut drag_end_event, target);
-
-                    // Clean up event cache
-                } else if self.event_cache().is_mouse_button_held(*b) {
-                    // Resolve click
-                    let focus = self.active_focus();
-                    if is_double_click {
-                        let mut event = Event::new(
-                            event::DoubleClick { button: *b },
+                        let mut drag_end_event = Event::new(
+                            event::DragEnd {
+                                button: self.event_cache().drag_button.unwrap(),
+                                start_pos: self.event_cache().drag_started.unwrap(),
+                            },
                             self.event_cache(),
                             focus,
                         );
-                        self.handle_event(Node::double_click, &mut event, None);
-                        // Unfocus when clicking a thing not focused
-                        if event.current_node_id != Some(self.active_focus())
-                        // Ignore the root node, which is the default focus
-                            && self.active_focus() != self.root_id()
-                        {
-                            // We don't want this to cause a scroll_to
-                            self.blur(&event, true);
-                        }
-                    } else {
-                        let mut event =
-                            Event::new(event::Click { button: *b }, self.event_cache(), focus);
-                        self.handle_event(Node::click, &mut event, None);
-                        // Unfocus when clicking a thing not focused
-                        if event.current_node_id != Some(self.active_focus())
-                        // Ignore the root node, which is the default focus
-                            && self.active_focus() != self.root_id()
-                        {
-                            // We don't want this to cause a scroll_to
-                            self.blur(&event, true);
-                        }
-                    };
-                }
-                // Clean up cache state
-                self.event_cache().drag_started = None;
-                self.event_cache().drag_button = None;
-                self.event_cache().mouse_up(*b);
-            }
-            Input::Press(Button::Keyboard(k)) => {
-                let focus = self.active_focus();
-                let mut event = Event::new(event::KeyDown { key: *k }, self.event_cache(), focus);
-                event.set_focus_stack(self.focus_stack());
-                self.handle_event(Node::key_down, &mut event, Some(focus));
-                // Update event cache for mod key state after handling the event: we can detect the first key down of a mod key by checking if it has been held yet
-                self.event_cache().key_down(*k);
-            }
-            Input::Release(Button::Keyboard(k)) => {
-                if self.event_cache().key_held(*k) {
-                    self.event_cache().key_up(*k);
-                    let focus = self.active_focus();
-                    let mut event =
-                        Event::new(event::KeyPress { key: *k }, self.event_cache(), focus);
-                    event.set_focus_stack(self.focus_stack());
-                    self.handle_event(Node::key_press, &mut event, Some(focus));
-                }
+                        drag_end_event.target = self.event_cache().drag_target;
 
-                let focus = self.active_focus();
-                let mut event = Event::new(event::KeyUp { key: *k }, self.event_cache(), focus);
-                event.set_focus_stack(self.focus_stack());
-                self.handle_event(Node::key_up, &mut event, Some(focus));
-            }
-            Input::Text(s) => {
-                let mods = self.event_cache().modifiers_held;
-                if !mods.alt && !mods.ctrl && !mods.meta {
-                    let focus = self.active_focus();
-                    let mut event = Event::new(
-                        event::TextEntry { text: s.clone() },
-                        self.event_cache(),
-                        focus,
-                    );
-                    event.set_focus_stack(self.focus_stack());
-                    self.handle_event(Node::text_entry, &mut event, Some(focus));
+                        self.event_cache().drag_started = None;
+                        self.event_cache().drag_button = None;
+
+                        self.handle_event_without_focus(Node::drag_end, &mut drag_end_event, None);
+                    }
+                    self.event_cache().clear();
                 }
-            }
-            Input::Focus(false) => {
-                self.event_cache().clear();
-                let focus = self.active_focus();
-                let mut event = Event::new(event::Blur, self.event_cache(), focus);
-                event.set_focus_stack(self.focus_stack());
-                self.with_node(|node| node.component.on_blur(&mut event));
-                self.apply_event_results(&event);
-            }
-            Input::Focus(true) => {
-                let focus = self.active_focus();
-                let mut event = Event::new(event::Focus, self.event_cache(), focus);
-                event.set_focus_stack(self.focus_stack());
-                self.with_node(|node| node.component.on_focus(&mut event));
-                self.apply_event_results(&event);
-            }
-            Input::Timer => {
-                let focus = self.active_focus();
-                let mut event = Event::new(event::Tick, self.event_cache(), focus);
-                self.with_node(|node| node.tick(&mut event));
-                let mut previously_focused_nodes = HashSet::new();
-                self.handle_focus_or_blur(&event, &mut previously_focused_nodes);
-                self.apply_event_results(&event);
-                self.handle_event_signals(&event, &mut previously_focused_nodes);
-                for custom_input in event.custom_inputs.drain(..) {
-                    match custom_input.downcast_ref::<Input>() {
-                        // If the custom input is an Input, handle it as a normal input event
-                        Some(input) => {
-                            if !self.handle_input(input) {
-                                self.event_cache().ignored = true;
+                Input::MouseEnterWindow => (),
+                Input::Drag(drag) => match drag {
+                    Drag::Start(data) => {
+                        self.event_cache().drag_data.push(data.clone());
+                    }
+                    Drag::Dragging => {
+                        let focus = self.active_focus();
+                        let mut drag_event =
+                            Event::new(event::DragTarget, self.event_cache(), focus);
+                        self.handle_event_without_focus(Node::drag_target, &mut drag_event, None);
+
+                        if drag_event.target != self.event_cache().drag_target {
+                            if self.event_cache().drag_target.is_some() {
+                                let mut leave_event =
+                                    Event::new(event::DragLeave, self.event_cache(), focus);
+                                let target = self.event_cache().drag_target;
+                                self.handle_event_without_focus(
+                                    Node::drag_leave,
+                                    &mut leave_event,
+                                    target,
+                                );
                             }
-                        }
-                        None => {
-                            let mut custom_input_event = Event::new(
-                                event::CustomInput { data: custom_input },
-                                self.event_cache(),
-                                focus,
-                            );
-                            custom_input_event.set_focus_stack(self.focus_stack());
-                            self.handle_event(
-                                Node::custom_input,
-                                &mut custom_input_event,
-                                Some(focus),
-                            );
-                            self.apply_event_results(&custom_input_event);
+                            if drag_event.target.is_some() {
+                                let mut enter_event = Event::new(
+                                    event::DragEnter {
+                                        data: self.event_cache().drag_data.clone(),
+                                    },
+                                    self.event_cache(),
+                                    focus,
+                                );
+                                self.handle_event_without_focus(
+                                    Node::drag_enter,
+                                    &mut enter_event,
+                                    drag_event.target,
+                                );
+                            }
+                            self.event_cache().drag_target = drag_event.target;
                         }
                     }
-                }
-            }
-            Input::MouseLeaveWindow => {
-                if self.event_cache().mouse_over.is_some() {
-                    let focus = self.active_focus();
-                    let mut leave_event = Event::new(event::MouseLeave, self.event_cache(), focus);
-                    let target = self.event_cache().mouse_over;
-                    self.handle_event(Node::mouse_leave, &mut leave_event, target);
-                }
-                if self.event_cache().drag_button.is_some() {
-                    let focus = self.active_focus();
-                    let mut drag_end_event = Event::new(
-                        event::DragEnd {
-                            button: self.event_cache().drag_button.unwrap(),
-                            start_pos: self.event_cache().drag_started.unwrap(),
-                        },
-                        self.event_cache(),
-                        focus,
-                    );
-                    drag_end_event.target = self.event_cache().drag_target;
-
-                    self.event_cache().drag_started = None;
-                    self.event_cache().drag_button = None;
-
-                    self.handle_event_without_focus(Node::drag_end, &mut drag_end_event, None);
-                }
-                self.event_cache().clear();
-            }
-            Input::MouseEnterWindow => (),
-            Input::Drag(drag) => match drag {
-                Drag::Start(data) => {
-                    self.event_cache().drag_data.push(data.clone());
-                }
-                Drag::Dragging => {
-                    let focus = self.active_focus();
-                    let mut drag_event = Event::new(event::DragTarget, self.event_cache(), focus);
-                    self.handle_event_without_focus(Node::drag_target, &mut drag_event, None);
-
-                    if drag_event.target != self.event_cache().drag_target {
+                    Drag::End => {
                         if self.event_cache().drag_target.is_some() {
+                            let focus = self.active_focus();
                             let mut leave_event =
                                 Event::new(event::DragLeave, self.event_cache(), focus);
                             let target = self.event_cache().drag_target;
@@ -544,51 +583,26 @@ pub(crate) trait LemnaUI {
                                 target,
                             );
                         }
-                        if drag_event.target.is_some() {
-                            let mut enter_event = Event::new(
-                                event::DragEnter {
-                                    data: self.event_cache().drag_data.clone(),
-                                },
-                                self.event_cache(),
-                                focus,
-                            );
-                            self.handle_event_without_focus(
-                                Node::drag_enter,
-                                &mut enter_event,
-                                drag_event.target,
-                            );
-                        }
-                        self.event_cache().drag_target = drag_event.target;
+                        self.event_cache().clear();
                     }
-                }
-                Drag::End => {
-                    if self.event_cache().drag_target.is_some() {
+                    Drag::Drop(data) => {
                         let focus = self.active_focus();
-                        let mut leave_event =
-                            Event::new(event::DragLeave, self.event_cache(), focus);
-                        let target = self.event_cache().drag_target;
-                        self.handle_event_without_focus(Node::drag_leave, &mut leave_event, target);
+                        let mut event = Event::new(
+                            event::DragDrop { data: data.clone() },
+                            self.event_cache(),
+                            focus,
+                        );
+                        let target = self.event_cache().drag_target.or(Some(self.root_id()));
+                        self.handle_event_without_focus(Node::drag_drop, &mut event, target);
+                        self.event_cache().clear();
                     }
-                    self.event_cache().clear();
+                },
+                Input::Exit => {
+                    self.exit();
                 }
-                Drag::Drop(data) => {
-                    let focus = self.active_focus();
-                    let mut event = Event::new(
-                        event::DragDrop { data: data.clone() },
-                        self.event_cache(),
-                        focus,
-                    );
-                    let target = self.event_cache().drag_target.or(Some(self.root_id()));
-                    self.handle_event_without_focus(Node::drag_drop, &mut event, target);
-                    self.event_cache().clear();
-                }
-            },
-            Input::Exit => {
-                self.exit();
             }
-        }
-        inst_end();
-        !self.event_cache().ignored
+            !self.event_cache().ignored
+        })
     }
 }
 

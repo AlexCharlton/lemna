@@ -22,7 +22,13 @@ members = [
 ]
 
 [features]
-default = ["antialiased_shapes", "open_iconic", "wgpu_renderer", "logs"]
+default = [
+    "antialiased_shapes",
+    "open_iconic",
+    "wgpu_renderer",
+    "logs",
+    "tracing",
+]
 logs = ["dep:log"]
 
 std = [
@@ -38,7 +44,7 @@ cpu_renderer = ["embedded-graphics", "tiny-skia"]
 # For std environments where we don't want to use wgpu
 std_cpu = ["cpu_renderer", "std", "softbuffer"]
 
-instrumented = ["superluminal-perf", "std"]
+tracing = ["dep:tracing", "std"]
 file_dialogs = ["rfd", "std"]
 shaders = [
     # This is a feature so that we can remove it for docs.rs. Does not to be directly included in downstream crates.
@@ -80,7 +86,7 @@ log = { version = "0.4", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 
 # Feature-dependent dependencies
-superluminal-perf = { version = "0.4", optional = true }
+tracing = { version = "0.1", optional = true }
 crossbeam-channel = { version = "0.4", optional = true }
 rfd = { version = "0.17", optional = true }
 embed-doc-image = { version = "0.1", optional = true }

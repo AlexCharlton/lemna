@@ -10,12 +10,12 @@ use super::softbuffer_draw_target::SoftBufferDrawTarget;
 use crate::component::Component;
 use crate::event::EventCache;
 use crate::focus::FocusState;
-use crate::instrumenting::*;
 use crate::layout::*;
 use crate::log_info;
 use crate::node::Node;
 use crate::render::{ActiveRenderer, Renderer};
 use crate::renderable::Caches;
+use crate::trace_span;
 use crate::window::Window;
 use crate::{Dirty, NodeId, base_types::*};
 
@@ -172,72 +172,71 @@ impl<A: 'static + Component + Default + Send + Sync> UI<A> {
             logical_size,
             scale_factor
         );
-        inst("UI::new");
-        let mut component = A::default();
-        component.init();
+        trace_span!("UI::new", {
+            let mut component = A::default();
+            component.init();
 
-        let renderer = Arc::new(RwLock::new(Some(ActiveRenderer::new(&window))));
-        let event_cache = EventCache::new(window.scale_factor());
+            let renderer = Arc::new(RwLock::new(Some(ActiveRenderer::new(&window))));
+            let event_cache = EventCache::new(window.scale_factor());
 
-        // Root node
-        let node = Arc::new(RwLock::new(Node::new(
-            Box::new(component),
-            0,
-            Layout::default(),
-        )));
-        let frame_dirty = Arc::new(RwLock::new(false));
-        let node_dirty = Arc::new(RwLock::new(Dirty::Full));
-        let references = Arc::new(RwLock::new(HashMap::new()));
-        let focus_state = Arc::new(RwLock::new(FocusState::default()));
-        let caches = Arc::new(RwLock::new(Caches::default()));
+            // Root node
+            let node = Arc::new(RwLock::new(Node::new(
+                Box::new(component),
+                0,
+                Layout::default(),
+            )));
+            let frame_dirty = Arc::new(RwLock::new(false));
+            let node_dirty = Arc::new(RwLock::new(Dirty::Full));
+            let references = Arc::new(RwLock::new(HashMap::new()));
+            let focus_state = Arc::new(RwLock::new(FocusState::default()));
+            let caches = Arc::new(RwLock::new(Caches::default()));
 
-        // Create a channel to speak to the renderer. Every time we send to this channel we want to trigger a render;
-        let (render_channel, receiver) = unbounded::<()>();
-        let render_thread = Self::render_thread(
-            receiver,
-            renderer.clone(),
-            caches.clone(),
-            node.clone(),
-            physical_size.clone(),
-            frame_dirty.clone(),
-            window.clone(),
-        );
+            // Create a channel to speak to the renderer. Every time we send to this channel we want to trigger a render;
+            let (render_channel, receiver) = unbounded::<()>();
+            let render_thread = Self::render_thread(
+                receiver,
+                renderer.clone(),
+                caches.clone(),
+                node.clone(),
+                physical_size.clone(),
+                frame_dirty.clone(),
+                window.clone(),
+            );
 
-        // Create a channel to speak to the drawer. Every time we send to this channel we want to trigger a draw;
-        let (draw_channel, receiver) = unbounded::<()>();
-        let draw_thread = Self::draw_thread(
-            receiver,
-            caches.clone(),
-            node.clone(),
-            logical_size.clone(),
-            scale_factor.clone(),
-            frame_dirty,
-            node_dirty.clone(),
-            references.clone(),
-            focus_state.clone(),
-            window.clone(),
-        );
+            // Create a channel to speak to the drawer. Every time we send to this channel we want to trigger a draw;
+            let (draw_channel, receiver) = unbounded::<()>();
+            let draw_thread = Self::draw_thread(
+                receiver,
+                caches.clone(),
+                node.clone(),
+                logical_size.clone(),
+                scale_factor.clone(),
+                frame_dirty,
+                node_dirty.clone(),
+                references.clone(),
+                focus_state.clone(),
+                window.clone(),
+            );
 
-        let n = Self {
-            window,
-            renderer,
-            caches,
-            render_channel,
-            _render_thread: render_thread,
-            draw_channel,
-            _draw_thread: draw_thread,
-            node,
-            phantom_app: PhantomData,
-            references,
-            focus_state,
-            scale_factor,
-            physical_size,
-            logical_size,
-            event_cache,
-            node_dirty,
-        };
-        inst_end();
-        n
+            Self {
+                window,
+                renderer,
+                caches,
+                render_channel,
+                _render_thread: render_thread,
+                draw_channel,
+                _draw_thread: draw_thread,
+                node,
+                phantom_app: PhantomData,
+                references,
+                focus_state,
+                scale_factor,
+                physical_size,
+                logical_size,
+                event_cache,
+                node_dirty,
+            }
+        })
     }
 
     #[allow(unused_variables)]
@@ -258,36 +257,36 @@ impl<A: 'static + Component + Default + Send + Sync> UI<A> {
 
             for _ in receiver.iter() {
                 if *frame_dirty.read().unwrap() {
-                    inst("UI::render");
-                    // Pull out size so it gets pulled into the renderer lock
-                    let size = *physical_size.read().unwrap();
-                    #[allow(unused_mut)]
-                    let mut caches = caches.write().unwrap();
+                    trace_span!("UI::render", {
+                        // Pull out size so it gets pulled into the renderer lock
+                        let size = *physical_size.read().unwrap();
+                        #[allow(unused_mut)]
+                        let mut caches = caches.write().unwrap();
 
-                    #[cfg(feature = "wgpu_renderer")]
-                    let presented = renderer.write().unwrap().as_mut().unwrap().render(
-                        &node.read().unwrap(),
-                        &mut caches,
-                        size,
-                    );
-
-                    #[cfg(feature = "std_cpu")]
-                    let presented = {
-                        draw_target.resize(size);
-                        renderer.write().unwrap().as_mut().unwrap().render(
-                            &mut draw_target,
+                        #[cfg(feature = "wgpu_renderer")]
+                        let presented = renderer.write().unwrap().as_mut().unwrap().render(
                             &node.read().unwrap(),
                             &mut caches,
                             size,
                         );
-                        true
-                    };
 
-                    // Keep dirty on failed present (e.g. Metal Occluded) so we retry.
-                    if presented {
-                        *frame_dirty.write().unwrap() = false;
-                    }
-                    inst_end();
+                        #[cfg(feature = "std_cpu")]
+                        let presented = {
+                            draw_target.resize(size);
+                            renderer.write().unwrap().as_mut().unwrap().render(
+                                &mut draw_target,
+                                &node.read().unwrap(),
+                                &mut caches,
+                                size,
+                            );
+                            true
+                        };
+
+                        // Keep dirty on failed present (e.g. Metal Occluded) so we retry.
+                        if presented {
+                            *frame_dirty.write().unwrap() = false;
+                        }
+                    });
                 }
             }
         })
@@ -311,98 +310,96 @@ impl<A: 'static + Component + Default + Send + Sync> UI<A> {
                 if *node_dirty.read().unwrap() == Dirty::Full {
                     // Set the node to clean right away so that concurrent events can reset it to dirty
                     *node_dirty.write().unwrap() = Dirty::No;
-                    inst("UI::draw");
-                    let logical_size = *logical_size.read().unwrap();
-                    let scale_factor = *scale_factor.read().unwrap();
-                    let mut new = Node::new(
-                        Box::<A>::default(),
-                        0,
-                        lay!(size: size!(logical_size.width as f32, logical_size.height as f32)),
-                    );
-
-                    {
-                        let mut caches = caches.write().unwrap();
-
-                        // We need to acquire a lock on the node once we `view` it, because we remove its state at this point
-                        let mut old = node.write().unwrap();
-                        inst("Node::view");
-                        let mut new_references = HashMap::new();
-                        let mut all_nodes = HashSet::new();
-                        let mut new_focus_state = FocusState::default();
-                        let root_id = old.id;
-                        new.view(
-                            Some(&mut old),
-                            &mut new_references,
-                            &mut new_focus_state,
-                            &mut all_nodes,
-                            root_id, // Root node is the default focus
+                    trace_span!("UI::draw", {
+                        let logical_size = *logical_size.read().unwrap();
+                        let scale_factor = *scale_factor.read().unwrap();
+                        let mut new = Node::new(
+                            Box::<A>::default(),
+                            0,
+                            lay!(size: size!(logical_size.width as f32, logical_size.height as f32)),
                         );
-                        inst_end();
 
-                        inst("Node::layout");
-                        new.layout(&caches, scale_factor);
-                        inst_end();
+                        {
+                            let mut caches = caches.write().unwrap();
 
-                        inst("Node::update_focus");
-                        // Handle focus changes
-                        // We layout first, since this may trigger ScrollTo Signals, which require the layout to be up-to-date
-                        let prev_focus = focus_state.read().unwrap().active();
+                            // We need to acquire a lock on the node once we `view` it, because we remove its state at this point
+                            let mut old = node.write().unwrap();
+                            let mut new_references = HashMap::new();
+                            let mut all_nodes = HashSet::new();
+                            let mut new_focus_state = FocusState::default();
+                            let root_id = old.id;
+                            trace_span!("Node::view", {
+                                new.view(
+                                    Some(&mut old),
+                                    &mut new_references,
+                                    &mut new_focus_state,
+                                    &mut all_nodes,
+                                    root_id, // Root node is the default focus
+                                );
+                            });
 
-                        new_focus_state.inherit_active(
-                            &focus_state.read().unwrap(),
-                            &all_nodes,
-                            root_id,
-                        );
-                        if new_focus_state.active() != prev_focus {
-                            // Use FocusContext to handle blur/focus events with signal support
-                            let prev_focus = focus_state.read().unwrap();
-                            let mut focus_ctx = super::FocusContext::new(
-                                &mut new,
-                                &mut new_focus_state,
-                                &new_references,
-                                scale_factor,
-                            );
-                            focus_ctx.handle_focus_change(&prev_focus);
-                            *node_dirty.write().unwrap() += focus_ctx.dirty;
+                            trace_span!("Node::layout", {
+                                new.layout(&caches, scale_factor);
+                            });
+
+                            trace_span!("Node::update_focus", {
+                                // Handle focus changes
+                                // We layout first, since this may trigger ScrollTo Signals, which require the layout to be up-to-date
+                                let prev_focus = focus_state.read().unwrap().active();
+
+                                new_focus_state.inherit_active(
+                                    &focus_state.read().unwrap(),
+                                    &all_nodes,
+                                    root_id,
+                                );
+                                if new_focus_state.active() != prev_focus {
+                                    // Use FocusContext to handle blur/focus events with signal support
+                                    let prev_focus = focus_state.read().unwrap();
+                                    let mut focus_ctx = super::FocusContext::new(
+                                        &mut new,
+                                        &mut new_focus_state,
+                                        &new_references,
+                                        scale_factor,
+                                    );
+                                    focus_ctx.handle_focus_change(&prev_focus);
+                                    *node_dirty.write().unwrap() += focus_ctx.dirty;
+                                }
+                                *references.write().unwrap() = new_references;
+                                *focus_state.write().unwrap() = new_focus_state;
+                            });
+
+                            let do_render = trace_span!("Node::render", {
+                                new.render(&mut caches, scale_factor)
+                            });
+
+                            *old = new;
+
+                            if do_render {
+                                window.redraw();
+                            }
+                            *frame_dirty.write().unwrap() = true;
                         }
-                        *references.write().unwrap() = new_references;
-                        *focus_state.write().unwrap() = new_focus_state;
-                        inst_end();
-
-                        inst("Node::render");
-                        let do_render = new.render(&mut caches, scale_factor);
-                        inst_end();
-
-                        *old = new;
-
-                        if do_render {
-                            window.redraw();
-                        }
-                        *frame_dirty.write().unwrap() = true;
-                    }
-
-                    inst_end();
+                    });
                 } else if *node_dirty.read().unwrap() == Dirty::RenderOnly {
                     // If the node is only render dirty, we don't need to re-compute it
                     *node_dirty.write().unwrap() = Dirty::No;
 
                     let mut caches = caches.write().unwrap();
                     let mut node = node.write().unwrap();
-                    inst("UI::draw");
-                    let scale_factor = *scale_factor.read().unwrap();
-                    inst("Node::reposition");
-                    node.reposition(scale_factor);
-                    inst_end();
+                    trace_span!("UI::draw", {
+                        let scale_factor = *scale_factor.read().unwrap();
+                        trace_span!("Node::reposition", {
+                            node.reposition(scale_factor);
+                        });
 
-                    inst("Node::render");
-                    let do_render = node.render(&mut caches, scale_factor);
-                    inst_end();
+                        let do_render =
+                            trace_span!("Node::render", { node.render(&mut caches, scale_factor) });
 
-                    if do_render {
-                        window.redraw();
-                    }
-                    *frame_dirty.write().unwrap() = true;
-                    inst_end();
+                        if do_render {
+                            window.redraw();
+                        }
+                        *frame_dirty.write().unwrap() = true;
+                    });
                 }
             }
         })

@@ -156,6 +156,7 @@ impl lemna::Component for App {
 // App setup
 fn main() {
     use simplelog::*;
+    use tracing_subscriber::layer::SubscriberExt;
 
     println!("hello");
     let _ = WriteLogger::init(
@@ -163,6 +164,11 @@ fn main() {
         ConfigBuilder::new().build(),
         std::fs::File::create("example-scroll.log").unwrap(),
     );
+    ::tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(tracing_tracy::TracyLayer::default()),
+    )
+    .expect("set tracy subscriber");
+
     lemna_baseview::Window::open_blocking::<App>(
         lemna_baseview::WindowOptions::new("Hello Scrolling", (800, 600)).resizable(false),
     );

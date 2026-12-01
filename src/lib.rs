@@ -17,7 +17,7 @@
 // If the `std` feature is not enabled, set no_std
 #![cfg_attr(not(feature = "std"), no_std)]
 
-pub mod instrumenting;
+pub mod tracing;
 
 mod logging;
 
