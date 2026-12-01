@@ -10,7 +10,7 @@ license = "MIT"
 
 [features]
 default = ["gpu_renderer", "logs"]
-instrumented = ["lemna/instrumented"]
+tracing = ["lemna/tracing"]
 cpu_renderer = ["lemna/std_cpu"]
 gpu_renderer = ["lemna/wgpu_renderer"]
 antialiased_shapes = ["lemna/antialiased_shapes"]

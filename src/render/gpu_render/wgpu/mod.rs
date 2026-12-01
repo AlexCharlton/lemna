@@ -7,10 +7,10 @@ use wgpu::{self, util::DeviceExt};
 mod context;
 
 use crate::base_types::{PixelSize, Rect};
-use crate::instrumenting::*;
 use crate::node::{Node, ScrollFrame};
 use crate::renderable::{Caches, Raster, Rectangle, Renderable, Shape, Text};
 use crate::window::Window;
+use crate::{trace_event, trace_span};
 
 pub mod pipelines;
 pub use pipelines::shared::VBDesc;
@@ -246,43 +246,46 @@ impl crate::render::Renderer for WGPURenderer {
     }
 
     fn render(&mut self, node: &Node, caches: &mut Caches, physical_size: PixelSize) -> bool {
-        inst("WGPURenderer::render#get_current_texture");
         let was_resized = self.do_resize(physical_size);
         // Update the viewport UBO as soon as the surface size changes — even if
         // get_current_texture fails (common Occluded on first macOS frames).
         // Otherwise a later successful frame draws with a zero matrix into a
         // white clear and the window looks blank.
         if was_resized {
-            evt("WGPURenderer::was_resized");
+            trace_event!("WGPURenderer::was_resized");
             self.update_ubo(physical_size);
         }
-        let output = match self.context.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(o)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(o) => o,
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                evt("CurrentSurfaceTexture::Timeout");
-                self.window.redraw();
-                return false;
+        let output = trace_span!("WGPURenderer::render#get_current_texture", {
+            match self.context.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(o)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(o) => Some(o),
+                wgpu::CurrentSurfaceTexture::Timeout => {
+                    trace_event!("CurrentSurfaceTexture::Timeout");
+                    self.window.redraw();
+                    None
+                }
+                wgpu::CurrentSurfaceTexture::Occluded => {
+                    // On macOS/Metal (wgpu 29+), the first frames often report Occluded
+                    // before AppKit has set NSWindowOcclusionStateVisible. Keep the
+                    // frame dirty and retry via redraw.
+                    trace_event!("CurrentSurfaceTexture::Occluded");
+                    self.window.redraw();
+                    None
+                }
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    trace_event!("CurrentSurfaceTexture::Lost or Outdated");
+                    self.do_resize(self.context.size());
+                    self.window.redraw();
+                    None
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    panic!("Failed to get current texture: validation error");
+                }
             }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                // On macOS/Metal (wgpu 29+), the first frames often report Occluded
-                // before AppKit has set NSWindowOcclusionStateVisible. Keep the
-                // frame dirty and retry via redraw.
-                evt("CurrentSurfaceTexture::Occluded");
-                self.window.redraw();
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                evt("CurrentSurfaceTexture::Lost or Outdated");
-                self.do_resize(self.context.size());
-                self.window.redraw();
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                panic!("Failed to get current texture: validation error");
-            }
+        });
+        let Some(output) = output else {
+            return false;
         };
-        inst_end();
         // Some backends need a configure+present cycle before the first real draw.
         // UBO is already up to date above; present an empty frame and redraw.
         if was_resized {
@@ -300,181 +303,189 @@ impl crate::render::Renderer for WGPURenderer {
         caches.text_buffer.unmark();
         caches.raster.unmark();
 
-        inst("WGPURenderer::render#collect_frames");
-        let mut frames = vec![FrameRenderables::default()];
-        let mut num_rects = 0;
-        let mut num_shapes = 0;
-        let mut num_texts = 0;
-        let mut num_rasters = 0;
-        for (renderable, aabb, frame) in node.iter_renderables() {
-            if frame != frames.last().unwrap().frame {
-                frames.push(FrameRenderables::new(frame.clone()))
-            }
-            match renderable {
-                Renderable::Rectangle(r) => {
-                    let frame = frames.last_mut().unwrap();
-                    frame.layer_order.push(LayerItem::Rect(frame.rects.len()));
-                    frame.rects.push((r, aabb));
-                    num_rects += 1;
+        let (frames, num_frames, num_rects, num_shapes, num_texts, num_rasters) =
+            trace_span!("WGPURenderer::render#collect_frames", {
+                let mut frames = vec![FrameRenderables::default()];
+                let mut num_rects = 0;
+                let mut num_shapes = 0;
+                let mut num_texts = 0;
+                let mut num_rasters = 0;
+                for (renderable, aabb, frame) in node.iter_renderables() {
+                    if frame != frames.last().unwrap().frame {
+                        frames.push(FrameRenderables::new(frame.clone()))
+                    }
+                    match renderable {
+                        Renderable::Rectangle(r) => {
+                            let frame = frames.last_mut().unwrap();
+                            frame.layer_order.push(LayerItem::Rect(frame.rects.len()));
+                            frame.rects.push((r, aabb));
+                            num_rects += 1;
+                        }
+                        Renderable::Shape(r) => {
+                            frames.last_mut().unwrap().push_shape(r, aabb);
+                            num_shapes += r.num_instances();
+                        }
+                        Renderable::Text(r) => {
+                            let frame = frames.last_mut().unwrap();
+                            frame.layer_order.push(LayerItem::Text(frame.texts.len()));
+                            frame.texts.push((r, aabb));
+                            num_texts += 1;
+                        }
+                        Renderable::Raster(r) => {
+                            let frame = frames.last_mut().unwrap();
+                            frame
+                                .layer_order
+                                .push(LayerItem::Raster(frame.rasters.len()));
+                            frame.rasters.push((r, aabb));
+                            num_rasters += 1;
+                        }
+                        #[cfg(test)]
+                        _ => panic!("Unsupported renderable: {:?}", renderable),
+                    }
                 }
-                Renderable::Shape(r) => {
-                    frames.last_mut().unwrap().push_shape(r, aabb);
-                    num_shapes += r.num_instances();
-                }
-                Renderable::Text(r) => {
-                    let frame = frames.last_mut().unwrap();
-                    frame.layer_order.push(LayerItem::Text(frame.texts.len()));
-                    frame.texts.push((r, aabb));
-                    num_texts += 1;
-                }
-                Renderable::Raster(r) => {
-                    let frame = frames.last_mut().unwrap();
-                    frame
-                        .layer_order
-                        .push(LayerItem::Raster(frame.rasters.len()));
-                    frame.rasters.push((r, aabb));
-                    num_rasters += 1;
-                }
-                #[cfg(test)]
-                _ => panic!("Unsupported renderable: {:?}", renderable),
-            }
-        }
-        let num_frames = frames.len();
-        inst_end();
+                let num_frames = frames.len();
+                (
+                    frames,
+                    num_frames,
+                    num_rects,
+                    num_shapes,
+                    num_texts,
+                    num_rasters,
+                )
+            });
 
-        inst("WGPURenderer::render#alloc_buffers");
-        self.stencil_pipeline
-            .alloc_instance_buffer(num_frames, &self.context.device);
-        self.rect_pipeline
-            .alloc_instance_buffer(num_rects, &self.context.device);
-        self.shape_pipeline
-            .alloc_instance_buffer(num_shapes, &self.context.device);
-        self.raster_pipeline
-            .alloc_instance_buffer(num_rasters, &self.context.device);
-        self.text_pipeline
-            .alloc_instance_buffer(num_texts, &self.context.device);
-        inst_end();
+        trace_span!("WGPURenderer::render#alloc_buffers", {
+            self.stencil_pipeline
+                .alloc_instance_buffer(num_frames, &self.context.device);
+            self.rect_pipeline
+                .alloc_instance_buffer(num_rects, &self.context.device);
+            self.shape_pipeline
+                .alloc_instance_buffer(num_shapes, &self.context.device);
+            self.raster_pipeline
+                .alloc_instance_buffer(num_rasters, &self.context.device);
+            self.text_pipeline
+                .alloc_instance_buffer(num_texts, &self.context.device);
+        });
 
-        inst("WGPURenderer::render#fill_buffers");
-        self.stencil_pipeline.fill_buffers(
-            &frames
-                .iter()
-                .flat_map(|f| f.frame.clone())
-                .collect::<Vec<Rect>>(),
-            &mut self.context.queue,
-        );
-        self.rect_pipeline.fill_buffers(
-            &frames
-                .iter()
-                .flat_map(|f| f.rects.clone())
-                .collect::<Vec<(&Rectangle, &Rect)>>(),
-            &mut self.context.queue,
-        );
-        self.shape_pipeline.fill_buffers(
-            &frames
-                .iter()
-                .flat_map(|f| f.shapes.clone())
-                .collect::<Vec<(&Shape, &Rect)>>(),
-            &self.context.device,
-            &mut self.context.queue,
-            &mut caches.shape_buffer,
-        );
-        self.text_pipeline.fill_buffers(
-            &frames
-                .iter()
-                .flat_map(|f| f.texts.clone())
-                .collect::<Vec<(&Text, &Rect)>>(),
-            &self.context.device,
-            &mut self.context.queue,
-            &caches.font,
-            &mut caches.text_buffer,
-        );
-        {
-            let cache_invalid = self.raster_pipeline.update_texture_cache(
+        trace_span!("WGPURenderer::render#fill_buffers", {
+            self.stencil_pipeline.fill_buffers(
                 &frames
                     .iter()
-                    .flat_map(|f| f.rasters.clone())
-                    .collect::<Vec<(&Raster, &Rect)>>(),
-                &self.context.device,
+                    .flat_map(|f| f.frame.clone())
+                    .collect::<Vec<Rect>>(),
                 &mut self.context.queue,
-                &mut caches.raster,
             );
-
-            self.raster_pipeline.fill_buffers(
+            self.rect_pipeline.fill_buffers(
                 &frames
                     .iter()
-                    .flat_map(|f| f.rasters.clone())
-                    .collect::<Vec<(&Raster, &Rect)>>(),
+                    .flat_map(|f| f.rects.clone())
+                    .collect::<Vec<(&Rectangle, &Rect)>>(),
+                &mut self.context.queue,
+            );
+            self.shape_pipeline.fill_buffers(
+                &frames
+                    .iter()
+                    .flat_map(|f| f.shapes.clone())
+                    .collect::<Vec<(&Shape, &Rect)>>(),
                 &self.context.device,
                 &mut self.context.queue,
-                &mut caches.raster,
-                &mut caches.image_buffer,
-                cache_invalid,
+                &mut caches.shape_buffer,
             );
-        }
-        inst_end();
-
-        inst("WGPURenderer::render#render_frames");
-        let mut command_buffers: Vec<wgpu::CommandBuffer> = vec![];
-        let antialiased_shapes = cfg!(feature = "antialiased_shapes");
-
-        if antialiased_shapes {
+            self.text_pipeline.fill_buffers(
+                &frames
+                    .iter()
+                    .flat_map(|f| f.texts.clone())
+                    .collect::<Vec<(&Text, &Rect)>>(),
+                &self.context.device,
+                &mut self.context.queue,
+                &caches.font,
+                &mut caches.text_buffer,
+            );
             {
-                let mut encoder =
-                    self.context
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("aa layer encoder"),
-                        });
-                self.clear_layer_target(&mut encoder, LayerTarget::Framebuffer);
-                self.encode_aa_layered_pass(&mut encoder, &frames, caches);
-                command_buffers.push(encoder.finish());
+                let cache_invalid = self.raster_pipeline.update_texture_cache(
+                    &frames
+                        .iter()
+                        .flat_map(|f| f.rasters.clone())
+                        .collect::<Vec<(&Raster, &Rect)>>(),
+                    &self.context.device,
+                    &mut self.context.queue,
+                    &mut caches.raster,
+                );
+
+                self.raster_pipeline.fill_buffers(
+                    &frames
+                        .iter()
+                        .flat_map(|f| f.rasters.clone())
+                        .collect::<Vec<(&Raster, &Rect)>>(),
+                    &self.context.device,
+                    &mut self.context.queue,
+                    &mut caches.raster,
+                    &mut caches.image_buffer,
+                    cache_invalid,
+                );
             }
-            {
-                let mut encoder =
-                    self.context
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("msaa composite encoder"),
-                        });
+        });
+
+        let command_buffers = trace_span!("WGPURenderer::render#render_frames", {
+            let mut command_buffers: Vec<wgpu::CommandBuffer> = vec![];
+            let antialiased_shapes = cfg!(feature = "antialiased_shapes");
+
+            if antialiased_shapes {
                 {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                        multiview_mask: None,
-                        label: Some("MSAA composite pass"),
-                    });
-                    self.msaa_pipeline.render_composite(&mut pass);
+                    let mut encoder = self.context.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor {
+                            label: Some("aa layer encoder"),
+                        },
+                    );
+                    self.clear_layer_target(&mut encoder, LayerTarget::Framebuffer);
+                    self.encode_aa_layered_pass(&mut encoder, &frames, caches);
+                    command_buffers.push(encoder.finish());
                 }
+                {
+                    let mut encoder = self.context.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor {
+                            label: Some("msaa composite encoder"),
+                        },
+                    );
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                            label: Some("MSAA composite pass"),
+                        });
+                        self.msaa_pipeline.render_composite(&mut pass);
+                    }
+                    command_buffers.push(encoder.finish());
+                }
+            } else {
+                let mut encoder =
+                    self.context
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("layer encoder"),
+                        });
+                self.clear_layer_target(&mut encoder, LayerTarget::Surface(&view));
+                self.encode_layered_pass(&mut encoder, &view, &frames, caches);
                 command_buffers.push(encoder.finish());
             }
-        } else {
-            let mut encoder =
-                self.context
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("layer encoder"),
-                    });
-            self.clear_layer_target(&mut encoder, LayerTarget::Surface(&view));
-            self.encode_layered_pass(&mut encoder, &view, &frames, caches);
-            command_buffers.push(encoder.finish());
-        }
-        inst_end();
+            command_buffers
+        });
 
-        inst("WGPURenderer::render#submit_command_buffers");
-        self.context.queue.submit(command_buffers);
-        self.context.queue.present(output);
-        inst_end();
+        trace_span!("WGPURenderer::render#submit_command_buffers", {
+            self.context.queue.submit(command_buffers);
+            self.context.queue.present(output);
+        });
         true
     }
 }
@@ -896,11 +907,11 @@ impl WGPURenderer {
         if size.width != self.context.surface_config.width
             || size.height != self.context.surface_config.height
         {
-            inst("WGPURenderer::resize_context");
-            self.context.resize(size.width, size.height);
-            self.msaa_pipeline
-                .resize(&self.context.device, &self.context.framebuffer);
-            inst_end();
+            trace_span!("WGPURenderer::resize_context", {
+                self.context.resize(size.width, size.height);
+                self.msaa_pipeline
+                    .resize(&self.context.device, &self.context.framebuffer);
+            });
             true
         } else {
             false

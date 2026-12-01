@@ -21,7 +21,14 @@ impl lemna::Component for App {
 }
 
 fn main() {
+    use tracing_subscriber::layer::SubscriberExt;
+
     println!("hello");
+    ::tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(tracing_tracy::TracyLayer::default()),
+    )
+    .expect("set tracy subscriber");
+
     lemna_baseview::Window::open_blocking::<App>(
         lemna_baseview::WindowOptions::new("Hello Text", (400, 300)).fonts(vec![(
             "noto sans regular".to_string(),

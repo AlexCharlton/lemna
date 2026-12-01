@@ -23,6 +23,7 @@ use fontdue::{
 use hashbrown::HashMap;
 
 use crate::style::HorizontalPosition;
+use crate::trace_span;
 
 type RwLock<T> = embassy_sync::rwlock::RwLock<CriticalSectionRawMutex, T>;
 
@@ -99,60 +100,62 @@ impl FontCache {
         alignment: HorizontalPosition,
         bounds: (f32, f32),
     ) -> (Vec<PositionedGlyph>, Vec<GlyphLines>, f32) {
-        let mut layout = embassy_futures::block_on(self.layout.write());
+        trace_span!("FontCache::layout_text", {
+            let mut layout = embassy_futures::block_on(self.layout.write());
 
-        let settings = LayoutSettings {
-            x: 0.0,
-            y: 0.0,
-            max_width: Some(bounds.0),
-            max_height: Some(bounds.1),
-            horizontal_align: match alignment {
-                HorizontalPosition::Left => HorizontalAlign::Left,
-                HorizontalPosition::Right => HorizontalAlign::Right,
-                HorizontalPosition::Center => HorizontalAlign::Center,
-            },
-            vertical_align: VerticalAlign::Top,
-            line_height: 1.0,
-            wrap_style: fontdue::layout::WrapStyle::Word,
-            wrap_hard_breaks: true,
-        };
-        layout.reset(&settings);
-        // TODO: Should accept an AABB and a start pos within it.
-        let scaled_size = base_size * scale_factor;
-        let base_font = self.font_or_default(base_font);
-
-        for TextSegment { text, size, font } in text {
-            layout.append(
-                &self.fonts,
-                &TextStyle {
-                    text,
-                    px: size.map_or(scaled_size, |s| s * scale_factor),
-                    font_index: font
-                        .as_ref()
-                        .and_then(|f| self.font(f))
-                        .unwrap_or(base_font)
-                        .0,
-                    user_data: (),
+            let settings = LayoutSettings {
+                x: 0.0,
+                y: 0.0,
+                max_width: Some(bounds.0),
+                max_height: Some(bounds.1),
+                horizontal_align: match alignment {
+                    HorizontalPosition::Left => HorizontalAlign::Left,
+                    HorizontalPosition::Right => HorizontalAlign::Right,
+                    HorizontalPosition::Center => HorizontalAlign::Center,
                 },
-            )
-        }
+                vertical_align: VerticalAlign::Top,
+                line_height: 1.0,
+                wrap_style: fontdue::layout::WrapStyle::Word,
+                wrap_hard_breaks: true,
+            };
+            layout.reset(&settings);
+            // TODO: Should accept an AABB and a start pos within it.
+            let scaled_size = base_size * scale_factor;
+            let base_font = self.font_or_default(base_font);
 
-        let mut glyphs = layout.glyphs().to_vec();
-        if let Some(last_glyph) = glyphs.last_mut() {
-            // Hack to ensure that the last glyph has a width, otherwise the text will be too narrow to be laid out correctly
-            if last_glyph.width == 0 {
-                let metrics = self.glyph_metrics(last_glyph);
-                last_glyph.width = metrics.advance_width.ceil() as usize;
+            for TextSegment { text, size, font } in text {
+                layout.append(
+                    &self.fonts,
+                    &TextStyle {
+                        text,
+                        px: size.map_or(scaled_size, |s| s * scale_factor),
+                        font_index: font
+                            .as_ref()
+                            .and_then(|f| self.font(f))
+                            .unwrap_or(base_font)
+                            .0,
+                        user_data: (),
+                    },
+                )
             }
-        }
-        (
-            glyphs,
-            layout
-                .lines()
-                .map(|lines| lines.to_vec())
-                .unwrap_or_default(),
-            layout.height(),
-        )
+
+            let mut glyphs = layout.glyphs().to_vec();
+            if let Some(last_glyph) = glyphs.last_mut() {
+                // Hack to ensure that the last glyph has a width, otherwise the text will be too narrow to be laid out correctly
+                if last_glyph.width == 0 {
+                    let metrics = self.glyph_metrics(last_glyph);
+                    last_glyph.width = metrics.advance_width.ceil() as usize;
+                }
+            }
+            (
+                glyphs,
+                layout
+                    .lines()
+                    .map(|lines| lines.to_vec())
+                    .unwrap_or_default(),
+                layout.height(),
+            )
+        })
     }
 
     pub fn glyph_metrics(&self, glyph: &PositionedGlyph) -> Metrics {
