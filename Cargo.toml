@@ -19,6 +19,7 @@ members = [
     "nice-plug/examples/hello",
     "nice-plug/examples/params",
     "nice-plug/examples/dnd",
+    "nice-plug/examples/keys",
 ]
 
 [features]
@@ -104,8 +105,9 @@ lyon = "1.0"
 ttf-noto-sans = "0.1"
 
 [workspace.dependencies.baseview]
-version = "0.4"
-# git = "https://github.com/AlexCharlton/baseview.git"
+# version = "0.4"
+git = "https://github.com/AlexCharlton/baseview.git"
+branch = "forward_keys_patch"
 # path = "../external/baseview"
 
 [workspace.dependencies.nice-plug]
