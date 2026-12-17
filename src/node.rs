@@ -763,6 +763,26 @@ impl Node {
         event: &mut Event<E>,
         handler: fn(&mut Self, &mut Event<E>),
     ) {
+        self.handle_targeted_event_inner(event, handler, false);
+    }
+
+    /// Like [`handle_targeted_event`], but continues bubbling to all ancestors while
+    /// `event.bubbles` is set (not only focus-stack members). Used for sticky
+    /// MouseUp/Click delivery so parent widgets still see bubbled events after scroll.
+    fn handle_targeted_event_bubble<E: EventInput>(
+        &mut self,
+        event: &mut Event<E>,
+        handler: fn(&mut Self, &mut Event<E>),
+    ) {
+        self.handle_targeted_event_inner(event, handler, true);
+    }
+
+    fn handle_targeted_event_inner<E: EventInput>(
+        &mut self,
+        event: &mut Event<E>,
+        handler: fn(&mut Self, &mut Event<E>),
+        bubble_to_all_ancestors: bool,
+    ) {
         if let Some(mut stack) = event
             .target
             .and_then(|target| self.get_target_stack(target, true))
@@ -786,7 +806,7 @@ impl Node {
                 event.focus_stack.pop();
             }
             stack.pop();
-            // The event is no longer going to be passed to the targeted node but it can still bubble to ancestors in the focus stack.
+            // Primary target done; bubble to ancestors (all, or focus-stack only).
             event.is_primary_target = false;
             loop {
                 let node = self.get_target_from_stack(&stack);
@@ -794,14 +814,17 @@ impl Node {
                 #[cfg(debug_assertions)]
                 event.stack_names.push(node.component.name().to_string());
 
-                if event.bubbles && event.focus_stack.last() == Some(&node.id) {
+                let in_focus_stack = event.focus_stack.last() == Some(&node.id);
+                if event.bubbles && (bubble_to_all_ancestors || in_focus_stack) {
                     event.current_node_id = Some(node.id);
                     event.current_aabb = Some(node.aabb);
                     event.current_inner_scale = node.inner_scale;
                     handler(node, event);
                     event.resolve_signal_children(node);
                     event.dirty(node.component.is_dirty());
-                    event.focus_stack.pop();
+                    if in_focus_stack {
+                        event.focus_stack.pop();
+                    }
                 }
                 let mut dirty = false;
                 let mut render_dirty = false;
@@ -823,7 +846,13 @@ impl Node {
                 } else if render_dirty {
                     event.dirty(crate::Dirty::RenderOnly);
                 }
-                if next_messages.is_empty() && event.focus_stack.is_empty() || stack.is_empty() {
+                let should_continue = if bubble_to_all_ancestors {
+                    // Keep walking ancestors while bubbling or propagating messages.
+                    event.bubbles || !next_messages.is_empty()
+                } else {
+                    !next_messages.is_empty() || !event.focus_stack.is_empty()
+                };
+                if !should_continue || stack.is_empty() {
                     event.stack.reverse();
                     #[cfg(debug_assertions)]
                     event.stack_names.reverse();
@@ -847,11 +876,21 @@ impl Node {
     }
 
     pub(crate) fn mouse_down(&mut self, event: &mut Event<event::MouseDown>) {
-        self.handle_event_under_mouse(event, |node, e| node.component.on_mouse_down(e));
+        self.handle_event_under_mouse(event, |node, e| {
+            // Capture the topmost hit (processed first) as the sticky press target.
+            if e.target.is_none() {
+                e.target = Some(node.id);
+            }
+            node.component.on_mouse_down(e)
+        });
     }
 
     pub(crate) fn mouse_up(&mut self, event: &mut Event<event::MouseUp>) {
-        self.handle_event_under_mouse(event, |node, e| node.component.on_mouse_up(e));
+        if event.target.is_some() {
+            self.handle_targeted_event_bubble(event, |node, e| node.component.on_mouse_up(e));
+        } else {
+            self.handle_event_under_mouse(event, |node, e| node.component.on_mouse_up(e));
+        }
     }
 
     pub(crate) fn mouse_enter(&mut self, event: &mut Event<event::MouseEnter>) {
@@ -863,11 +902,19 @@ impl Node {
     }
 
     pub(crate) fn click(&mut self, event: &mut Event<event::Click>) {
-        self.handle_event_under_mouse(event, |node, e| node.component.on_click(e));
+        if event.target.is_some() {
+            self.handle_targeted_event_bubble(event, |node, e| node.component.on_click(e));
+        } else {
+            self.handle_event_under_mouse(event, |node, e| node.component.on_click(e));
+        }
     }
 
     pub(crate) fn double_click(&mut self, event: &mut Event<event::DoubleClick>) {
-        self.handle_event_under_mouse(event, |node, e| node.component.on_double_click(e));
+        if event.target.is_some() {
+            self.handle_targeted_event_bubble(event, |node, e| node.component.on_double_click(e));
+        } else {
+            self.handle_event_under_mouse(event, |node, e| node.component.on_double_click(e));
+        }
     }
 
     pub(crate) fn set_focus(&mut self, event: &mut Event<event::Focus>) {
