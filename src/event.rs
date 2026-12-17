@@ -584,6 +584,10 @@ pub(crate) struct EventCache {
     // This is used as the indicator of whether a drag is actually ongoing
     pub drag_button: Option<MouseButton>,
     pub drag_target: Option<u64>,
+    // Sticky press targeting: deliver MouseUp/Click to the node that received MouseDown
+    // even if scroll/layout moved it out from under the cursor.
+    pub mouse_down_target: Option<u64>,
+    pub mouse_down_button: Option<MouseButton>,
     pub scale_factor: f32,
     pub drag_data: Vec<Data>,
 }
@@ -599,6 +603,8 @@ impl fmt::Debug for EventCache {
             .field("drag_started", &self.drag_started)
             .field("drag_button", &self.drag_button)
             .field("drag_target", &self.drag_target)
+            .field("mouse_down_target", &self.mouse_down_target)
+            .field("mouse_down_button", &self.mouse_down_button)
             .field("scale_factor", &self.scale_factor)
             .field("drag_data", &self.drag_data)
             .finish()
@@ -619,6 +625,8 @@ impl EventCache {
             drag_button: None,
             drag_started: None,
             drag_target: None,
+            mouse_down_target: None,
+            mouse_down_button: None,
             drag_data: vec![],
             scale_factor,
         }
@@ -631,6 +639,8 @@ impl EventCache {
         self.drag_button = None;
         self.drag_started = None;
         self.drag_target = None;
+        self.mouse_down_target = None;
+        self.mouse_down_button = None;
         self.drag_data = vec![];
     }
 

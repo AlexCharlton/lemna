@@ -329,12 +329,19 @@ pub(crate) trait LemnaUI {
                     let mut event =
                         Event::new(event::MouseDown { button: *b }, self.event_cache(), focus);
                     self.handle_event(Node::mouse_down, &mut event, None);
+                    self.event_cache().mouse_down_target = event.target;
+                    self.event_cache().mouse_down_button = Some(*b);
                 }
                 Input::Release(Button::Mouse(b)) => {
+                    let press_target = if self.event_cache().mouse_down_button == Some(*b) {
+                        self.event_cache().mouse_down_target
+                    } else {
+                        None
+                    };
                     let focus = self.active_focus();
                     let mut event =
                         Event::new(event::MouseUp { button: *b }, self.event_cache(), focus);
-                    self.handle_event(Node::mouse_up, &mut event, None);
+                    self.handle_event(Node::mouse_up, &mut event, press_target);
 
                     let mut is_double_click = false;
                     // Double clicking
@@ -367,7 +374,7 @@ pub(crate) trait LemnaUI {
                             let focus = self.active_focus();
                             let mut click_event =
                                 Event::new(event::Click { button: *b }, self.event_cache(), focus);
-                            self.handle_event(Node::click, &mut click_event, None);
+                            self.handle_event(Node::click, &mut click_event, press_target);
                         }
 
                         let focus = self.active_focus();
@@ -392,7 +399,7 @@ pub(crate) trait LemnaUI {
                                 self.event_cache(),
                                 focus,
                             );
-                            self.handle_event(Node::double_click, &mut event, None);
+                            self.handle_event(Node::double_click, &mut event, press_target);
                             // Unfocus when clicking a thing not focused
                             if event.current_node_id != Some(self.active_focus())
                         // Ignore the root node, which is the default focus
@@ -404,7 +411,7 @@ pub(crate) trait LemnaUI {
                         } else {
                             let mut event =
                                 Event::new(event::Click { button: *b }, self.event_cache(), focus);
-                            self.handle_event(Node::click, &mut event, None);
+                            self.handle_event(Node::click, &mut event, press_target);
                             // Unfocus when clicking a thing not focused
                             if event.current_node_id != Some(self.active_focus())
                         // Ignore the root node, which is the default focus
@@ -418,6 +425,8 @@ pub(crate) trait LemnaUI {
                     // Clean up cache state
                     self.event_cache().drag_started = None;
                     self.event_cache().drag_button = None;
+                    self.event_cache().mouse_down_target = None;
+                    self.event_cache().mouse_down_button = None;
                     self.event_cache().mouse_up(*b);
                 }
                 Input::Press(Button::Keyboard(k)) => {
