@@ -769,12 +769,13 @@ impl Node {
     /// Like [`handle_targeted_event`], but continues bubbling to all ancestors while
     /// `event.bubbles` is set (not only focus-stack members). Used for sticky
     /// MouseUp/Click delivery so parent widgets still see bubbled events after scroll.
+    /// Returns `false` if the target is missing so the caller can fall back to hit-testing.
     fn handle_targeted_event_bubble<E: EventInput>(
         &mut self,
         event: &mut Event<E>,
         handler: fn(&mut Self, &mut Event<E>),
-    ) {
-        self.handle_targeted_event_inner(event, handler, true);
+    ) -> bool {
+        self.handle_targeted_event_inner(event, handler, true)
     }
 
     fn handle_targeted_event_inner<E: EventInput>(
@@ -782,12 +783,16 @@ impl Node {
         event: &mut Event<E>,
         handler: fn(&mut Self, &mut Event<E>),
         bubble_to_all_ancestors: bool,
-    ) {
+    ) -> bool {
         if let Some(mut stack) = event
             .target
             .and_then(|target| self.get_target_stack(target, true))
         {
             let node = self.get_target_from_stack(&stack);
+            // Match under-mouse delivery: apply along the path to the target.
+            if node.suppress_passive_focus_change {
+                event.suppress_passive_focus_change();
+            }
             event.stack.push(node.id);
 
             #[cfg(debug_assertions)]
@@ -800,7 +805,7 @@ impl Node {
             event.resolve_signal_children(node);
             event.dirty(node.component.is_dirty());
             if stack.is_empty() {
-                return;
+                return true;
             }
             if event.focus_stack.last() == Some(&node.id) {
                 event.focus_stack.pop();
@@ -810,6 +815,9 @@ impl Node {
             event.is_primary_target = false;
             loop {
                 let node = self.get_target_from_stack(&stack);
+                if node.suppress_passive_focus_change {
+                    event.suppress_passive_focus_change();
+                }
                 event.stack.push(node.id);
                 #[cfg(debug_assertions)]
                 event.stack_names.push(node.component.name().to_string());
@@ -856,12 +864,13 @@ impl Node {
                     event.stack.reverse();
                     #[cfg(debug_assertions)]
                     event.stack_names.reverse();
-                    return;
+                    return true;
                 }
                 event.messages = next_messages;
                 stack.pop();
             }
         }
+        false
     }
 
     pub(crate) fn mouse_motion(&mut self, event: &mut Event<event::MouseMotion>) {
@@ -886,9 +895,8 @@ impl Node {
     }
 
     pub(crate) fn mouse_up(&mut self, event: &mut Event<event::MouseUp>) {
-        if event.target.is_some() {
-            self.handle_targeted_event_bubble(event, |node, e| node.component.on_mouse_up(e));
-        } else {
+        if !self.handle_targeted_event_bubble(event, |node, e| node.component.on_mouse_up(e)) {
+            event.target = None;
             self.handle_event_under_mouse(event, |node, e| node.component.on_mouse_up(e));
         }
     }
@@ -902,17 +910,15 @@ impl Node {
     }
 
     pub(crate) fn click(&mut self, event: &mut Event<event::Click>) {
-        if event.target.is_some() {
-            self.handle_targeted_event_bubble(event, |node, e| node.component.on_click(e));
-        } else {
+        if !self.handle_targeted_event_bubble(event, |node, e| node.component.on_click(e)) {
+            event.target = None;
             self.handle_event_under_mouse(event, |node, e| node.component.on_click(e));
         }
     }
 
     pub(crate) fn double_click(&mut self, event: &mut Event<event::DoubleClick>) {
-        if event.target.is_some() {
-            self.handle_targeted_event_bubble(event, |node, e| node.component.on_double_click(e));
-        } else {
+        if !self.handle_targeted_event_bubble(event, |node, e| node.component.on_double_click(e)) {
+            event.target = None;
             self.handle_event_under_mouse(event, |node, e| node.component.on_double_click(e));
         }
     }

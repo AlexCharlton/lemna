@@ -342,6 +342,7 @@ pub(crate) trait LemnaUI {
                     let mut event =
                         Event::new(event::MouseUp { button: *b }, self.event_cache(), focus);
                     self.handle_event(Node::mouse_up, &mut event, press_target);
+                    let suppress_passive_focus_change = event.suppress_passive_focus_change;
 
                     let mut is_double_click = false;
                     // Double clicking
@@ -400,6 +401,7 @@ pub(crate) trait LemnaUI {
                                 focus,
                             );
                             self.handle_event(Node::double_click, &mut event, press_target);
+                            event.suppress_passive_focus_change |= suppress_passive_focus_change;
                             // Unfocus when clicking a thing not focused
                             if event.current_node_id != Some(self.active_focus())
                         // Ignore the root node, which is the default focus
@@ -412,6 +414,7 @@ pub(crate) trait LemnaUI {
                             let mut event =
                                 Event::new(event::Click { button: *b }, self.event_cache(), focus);
                             self.handle_event(Node::click, &mut event, press_target);
+                            event.suppress_passive_focus_change |= suppress_passive_focus_change;
                             // Unfocus when clicking a thing not focused
                             if event.current_node_id != Some(self.active_focus())
                         // Ignore the root node, which is the default focus
